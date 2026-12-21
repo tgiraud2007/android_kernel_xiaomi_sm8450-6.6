@@ -1,0 +1,109 @@
+name: Build Marble Kernel 6.6
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Kernel
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: |
+        sudo apt update
+        sudo apt install -y bc bison build-essential flex libssl-dev libelf-dev zip \
+          gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git curl \
+          liblz4-tool libxml2-utils python3 ccache
+
+    - name: Download AOSP Clang
+      run: |
+        mkdir -p $HOME/clang
+        cd $HOME/clang
+        # Используем -O для правильного имени файла
+        wget -q -O clang.tar.gz https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r510928.tar.gz
+        tar -xzf clang.tar.gz
+        echo "$HOME/clang/bin" >> $GITHUB_PATH
+
+    - name: Fetch DTS, Defconfig and Patch Makefile
+      run: |
+        set +e
+        rm -rf ../marble-dts ../marble-device
+        git clone https://github.com/nekoshirro/platform_kernel_xiaomi_marble-devicetrees.git ../marble-dts
+        git clone https://github.com/cupid-development/android_device_xiaomi_marble.git ../marble-device
+        
+        mkdir -p arch/arm64/boot/dts/vendor/qcom
+        mkdir -p arch/arm64/configs
+        
+        cp -r ../marble-dts/* arch/arm64/boot/dts/vendor/qcom/
+        echo "dtb-\$(CONFIG_ARCH_QCOM) += marble.dtb" >> arch/arm64/boot/dts/vendor/qcom/Makefile
+        
+        # Берем конфиг
+        if [ -f ../marble-device/configs/marble_defconfig ]; then
+          cp ../marble-device/configs/marble_defconfig arch/arm64/configs/
+        else
+          cp arch/arm64/configs/gki_defconfig arch/arm64/configs/marble_defconfig
+        fi
+        
+        # СРАЗУ правим конфиг (до olddefconfig)
+        sed -i 's/CONFIG_UAPI_HEADER_TEST=y/# CONFIG_UAPI_HEADER_TEST is not set/' arch/arm64/configs/marble_defconfig
+        scripts/config --file arch/arm64/configs/marble_defconfig --enable MODULES
+        scripts/config --file arch/arm64/configs/marble_defconfig --enable MODULE_UNLOAD
+        scripts/config --file arch/arm64/configs/marble_defconfig --enable VENDOR_DLKM
+        exit 0
+
+    - name: Patch Vendor Headers
+      run: |
+        find . -name "videodev2.h" -exec sed -i 's/struct timespec                 timestamp;/struct __kernel_timespec timestamp;/' {} \;
+        find . -name "ispv3_defs.h" -exec sed -i '1i #include <linux/types.h>' {} \;
+
+    - name: Build Kernel & Modules
+      run: |
+        export ARCH=arm64
+        export SUBARCH=arm64
+        export CC=clang
+        export CLANG_TRIPLE=aarch64-linux-gnu-
+        export CROSS_COMPILE=aarch64-linux-gnu-
+        export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+        
+        make O=out ARCH=arm64 CC=clang marble_defconfig
+        # Синхронизация с ядром 6.6
+        make O=out ARCH=arm64 CC=clang olddefconfig
+        
+        # Сборка Image, DTB и модулей
+        make O=out ARCH=arm64 CC=clang LLVM=1 -j$(nproc) Image.gz dtbs modules KCFLAGS="-Wno-error -Wno-c++-comments -Wno-incompatible-pointer-types" 2>&1 | tee build.log
+
+    - name: Package AnyKernel3
+      run: |
+        git clone https://github.com/osm0sis/AnyKernel3.git anykernel
+        
+        # Проверяем наличие Image
+        if [ -f out/arch/arm64/boot/Image.gz ]; then
+          cp out/arch/arm64/boot/Image.gz anykernel/
+        elif [ -f out/arch/arm64/boot/Image ]; then
+          cp out/arch/arm64/boot/Image anykernel/
+        else
+          echo "================ ОШИБКА: ЯДРО НЕ СОБРАЛОСЬ ================"
+          exit 1
+        fi
+        
+        mkdir -p anykernel/dtb
+        find out/arch/arm64/boot/dts -name "*.dtb" -exec cp {} anykernel/dtb/ \;
+        
+        mkdir -p anykernel/modules
+        find out -name "*.ko" -exec cp {} anykernel/modules/ \;
+        
+        cd anykernel
+        sed -i 's/do.devicecheck=0/do.devicecheck=1/g' anykernel.sh
+        sed -i 's/device.name1=.*/device.name1=marble/g' anykernel.sh
+        
+        # Надежная активация модулей
+        sed -i 's/^#*do.modules=.*/do.modules=1/g' anykernel.sh
+        if ! grep -q "do.modules=1" anykernel.sh; then echo "do.modules=1" >> anykernel.sh; fi
+        
+        zip -r9 ../Kernel_6.6_Marble.zip * -x .git/* *.zip
+
+    - name: Upload Kernel ZIP
+      uses: actions/upload-artifact@v4
+      with:
+        name: Kernel_6.6_Marble
+        path: Kernel_6.6_Marble.zip
