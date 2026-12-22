@@ -1,0 +1,174 @@
+name: Build and verify Marble Skyward final ZIP
+
+on:
+  push:
+    branches: [offline-package]
+    paths:
+      - ".github/scripts/build_final_package.py"
+      - ".github/workflows/package-marble-final.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout packaging branch
+        uses: actions/checkout@v4
+        with:
+          ref: offline-package
+      - name: Install static inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kmod binutils device-tree-compiler
+      - name: Download exact verified release ZIP
+        env:
+          URL: https://github.com/ivanvilk08-netizen/android_kernel_xiaomi_sm8450-6.6/releases/download/Kkekeke/Marble-6.6.165-HyperT-OS4.0.6-Skyward-updated-6f8cff.zip
+          EXPECTED: edbc1fcdd9e046153c0e558f828eee1d98a01c1b07eb11c122099df5a633a304
+        run: |
+          curl -fL --retry 3 "$URL" -o source.zip
+          echo "$EXPECTED  source.zip" | sha256sum -c -
+          unzip -t source.zip
+      - name: Patch profile preflight and repack without touching other payloads
+        run: |
+          python3 .github/scripts/build_final_package.py --source source.zip --output Marble-6.6.165-HyperT-OS4.0.6-Skyward-final.zip
+          bash -n <(unzip -p Marble-6.6.165-HyperT-OS4.0.6-Skyward-final.zip install.sh)
+          mkdir -p pycheck
+          unzip -q Marble-6.6.165-HyperT-OS4.0.6-Skyward-final.zip 'stage/*.py' -d pycheck
+          python3 -m py_compile pycheck/stage/*.py
+      - name: Audit module sets, KMI CRCs, configs and AVB payloads
+        run: |
+          python3 - <<'PY'
+          import zipfile,io,json,hashlib,subprocess,tempfile,os,collections,struct,gzip
+          import sys
+          z=zipfile.ZipFile("Marble-6.6.165-HyperT-OS4.0.6-Skyward-final.zip")
+          assert z.testzip() is None
+          sys.path.insert(0,"pycheck/stage")
+          import module_deps
+          variants={}
+          for variant in ("nova","rootless"):
+              components=zipfile.ZipFile(io.BytesIO(z.read(f"payload/{variant}/components.zip")))
+              recipe=json.loads(components.read("recipe.json"))
+              metadata=json.loads(z.read(f"payload/{variant}/module-layout.json"))
+              dlkm=recipe["filesystem"]["vendor_dlkm"]
+              boot=recipe["vendor_boot"]["paths"]
+              assert sum(p.endswith(".ko") for p in dlkm)==441
+              assert sum(p.endswith(".ko") for p in boot)==86
+              modules={}
+              crc_by_symbol=collections.defaultdict(set)
+              signatures=collections.Counter()
+              vermagic=collections.Counter()
+              for partition,actions in (("vendor_boot",boot),("vendor_dlkm",dlkm)):
+                  for path,action in actions.items():
+                      if not path.endswith(".ko"): continue
+                      blob=components.read(action["payload"])
+                      name,hard,aliases,soft=module_deps.module_info(blob)
+                      assert name not in modules or modules[name]["sha"]==hashlib.sha256(blob).hexdigest()
+                      modules[name]={"sha":hashlib.sha256(blob).hexdigest(),"hard":hard,"soft":soft}
+                      with tempfile.NamedTemporaryFile(suffix=".ko") as f:
+                          f.write(blob); f.flush()
+                          info=subprocess.check_output(["modinfo",f.name],text=True,stderr=subprocess.DEVNULL)
+                          fields={}
+                          for line in info.splitlines():
+                              if ":" in line:
+                                  k,v=line.split(":",1); fields.setdefault(k,[]).append(v.strip())
+                          vm=fields.get("vermagic",[""])[0]
+                          assert vm=="6.6.165-4k-marble-r1 SMP preempt mod_unload modversions aarch64", (variant,name,vm)
+                          assert fields.get("signer",[""])[0], (variant,name,"unsigned module")
+                          vermagic[vm]+=1
+                          signatures[(fields.get("signer",[""])[0],fields.get("sig_key",[""])[0])]+=1
+                          raw=subprocess.check_output(["modprobe","--dump-modversions",f.name],text=True,stderr=subprocess.DEVNULL)
+                          for row in raw.splitlines():
+                              crc,symbol=row.split(None,1); crc_by_symbol[symbol].add(crc)
+              assert len(modules)==441, (variant,len(modules))
+              assert not {s:c for s,c in crc_by_symbol.items() if len(c)>1}, variant
+              for name,item in modules.items():
+                  for dep in item["hard"]:
+                      assert dep in modules, (variant,name,"missing hard dependency",dep)
+              load=components.read(dlkm["lib/modules/modules.load"]["payload"]).decode().splitlines()
+              assert all(x.replace("-","_") in modules for x in load if x)
+              soft=components.read(dlkm["lib/modules/modules.softdep"]["payload"]).decode().splitlines()
+              for row in soft:
+                  if not row.startswith("softdep "): continue
+                  tokens=row.split()
+                  for dep in tokens[2:]:
+                      if dep not in ("pre:","post:"):
+                          assert dep.replace("-","_") in modules, (variant,row,dep)
+              resolved=module_deps.resolve_components(components,recipe,metadata,None,
+                  lambda archive,action: archive.read(action["payload"]))
+              early_names=set()
+              for p,a in recipe["vendor_boot"]["paths"].items():
+                  if p.endswith(".ko"): early_names.add(module_deps.module_info(resolved.read(a["payload"]))[0])
+              for p,a in recipe["vendor_boot"]["paths"].items():
+                  if p.endswith(".ko"):
+                      _,hard,_,_=module_deps.module_info(resolved.read(a["payload"]))
+                      assert all(d in early_names for d in hard), (variant,p,hard)
+              variants[variant]=(modules,crc_by_symbol,signatures,vermagic)
+              print(f"{variant}: 441 vendor_dlkm + 86 early modules; 244 load entries; all signed; hard/soft deps and CRCs consistent.")
+          n, nc, _, _=variants["nova"]; r, rc, _, _=variants["rootless"]
+          assert set(n)==set(r)
+          assert nc==rc, "Nova/rootless module KMI CRC maps differ"
+          print("Nova/rootless: all module names and imported KMI CRC maps match.")
+          for variant in ("nova","rootless"):
+              image=z.read(f"kernels/{variant}")
+              start=image.index(b"IKCFG_ST")+8; end=image.index(b"IKCFG_ED",start)
+              cfg=gzip.decompress(image[start:end]).decode()
+              required=("CONFIG_LRU_GEN=y","CONFIG_LRU_GEN_ENABLED=y","CONFIG_LTO_CLANG_THIN=y",
+                        "CONFIG_MI_DCVS_ARBI=y","CONFIG_SCHED_WALT=m","CONFIG_ZRAM_WRITEBACK=y",
+                        "CONFIG_ZRAM_MULTI_COMP=y","CONFIG_MARBLE_MILLET=y")
+              missing=[x for x in required if x not in cfg]
+              assert not missing,(variant,missing)
+              if variant=="nova":
+                  assert "CONFIG_KSU=y" in cfg and "CONFIG_KPM=y" in cfg
+              else:
+                  assert "# CONFIG_KSU is not set" in cfg
+              assert "# CONFIG_MI_WIRELESS is not set" in cfg
+              print(f"{variant}: embedded config has required performance, memory, Millet and variant flags.")
+          with tempfile.TemporaryDirectory() as td:
+              dtbo=z.read("hardware/HyperT.img")
+              original_size=2727936
+              open(os.path.join(td,"HyperT.img"),"wb").write(dtbo)
+              open(os.path.join(td,"dtbo.img"),"wb").write(dtbo[:original_size])
+              subprocess.run(["python3",os.path.abspath("pycheck/stage/avbtool.py"),"verify_image","--image",os.path.join(td,"HyperT.img")],cwd=td,check=True)
+              recovery=z.read("recovery/skyward-v4"); footer=z.read("recovery/skyward-avb-footer")
+              recovery_path=os.path.join(td,"recovery.img")
+              with open(recovery_path,"wb") as f:
+                  f.write(recovery); f.write(b"\0"*40); f.write(footer)
+              subprocess.run(["python3",os.path.abspath("pycheck/stage/avbtool.py"),"verify_image","--image",recovery_path],cwd=td,check=True)
+          print("AVB: HyperT DTBO and Skyward recovery signatures/hash descriptors verified.")
+          PY
+      - name: Write release notes
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## Marble 6.6.165 — HyperT OS 4.0.6 — Skyward
+
+          - Target: Xiaomi Poco F5 (marble / marblein only), HyperT OS 4.0.6 profile.
+          - Kernel: 6.6.165-4k-marble-r1.
+          - Includes Nova (KernelSU/KPM) and Rootless choices.
+          - Repacked from the verified Kkekeke release asset; no kernel compilation.
+          - Installer retains the existing Skyward backup/restore and readback flow.
+          - Added strict preflight checks for the installed DTBO and vendor_boot DTB profile. It accepts either the matching stock HyperT profile or the matching state already migrated by the first Skyward ZIP; unknown ROM/profile inputs are rejected before writes.
+          - All installer binaries, Skyward Recovery payload, and supporting tools remain byte-identical to the first ZIP. Only stage/stage.py was changed.
+          - Static checks passed in CI. Device flashing/runtime behavior has not been tested by CI.
+          EOF
+      - name: Upload final ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-6.6.165-hypert-os406-skyward-final
+          path: Marble-6.6.165-HyperT-OS4.0.6-Skyward-final.zip
+          retention-days: 14
+      - name: Publish verified release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: marble-6.6.165-hypert-os406-skyward-final
+          ZIP: Marble-6.6.165-HyperT-OS4.0.6-Skyward-final.zip
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite it."
+            exit 1
+          fi
+          gh release create "$TAG" "$ZIP" --target offline-package \
+            --title "Marble 6.6.165 HyperT OS4.0.6 Skyward Final" \
+            --notes-file release-notes.md

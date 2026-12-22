@@ -1,0 +1,27 @@
+name: Fetch Marble 6.6.165 fixed release asset
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download exact fixed release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://github.com/ivanvilk08-netizen/android_kernel_xiaomi_sm8450-6.6/releases/download/Kkekeke/Marble-6.6.165-HyperT-OS4.0.6-Skyward-fixed.zip'
+          file='Marble-6.6.165-HyperT-OS4.0.6-Skyward-fixed.zip'
+          curl --fail --location --retry 3 --output "$file" "$url"
+          echo '291d6e0f8a5fc4eff3edf9cedc4a53d1bc5c9267d6a4fc703f4aa9708dcbda8f  '"$file" | sha256sum --check
+      - name: Upload verified fixed release ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-6.6.165-fixed-release-zip
+          path: Marble-6.6.165-HyperT-OS4.0.6-Skyward-fixed.zip
+          if-no-files-found: error
+          retention-days: 3
