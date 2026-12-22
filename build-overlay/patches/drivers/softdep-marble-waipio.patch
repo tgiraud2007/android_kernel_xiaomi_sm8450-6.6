@@ -1,0 +1,28 @@
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
+@@ -12583,7 +12583,14 @@
+ }
+ module_exit(ipa_module_exit);
+ 
++/* MDT helpers are hard dependencies when QCOM_MDT_LOADER is enabled. */
++#if !IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
+ MODULE_SOFTDEP("pre: subsys-pil-tz");
++#endif
++#if IS_ENABLED(CONFIG_ARM_SMMU)
++MODULE_SOFTDEP("pre: arm_smmu");
++#else
+ MODULE_SOFTDEP("pre: qcom-arm-smmu-mod");
++#endif
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("IPA HW device driver");
+ 
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
+@@ -710,5 +710,6 @@
+ module_init(msm_vidc_init);
+ module_exit(msm_vidc_exit);
+ 
+-MODULE_SOFTDEP("pre: subsys-pil-tz msm-mmrm");
++/* venus_hfi uses qcom_mdt_load/qcom_scm_pas_* hard dependencies. */
++MODULE_SOFTDEP("pre: msm-mmrm");
+ MODULE_LICENSE("GPL v2");

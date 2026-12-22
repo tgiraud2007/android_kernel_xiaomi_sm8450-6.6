@@ -1,0 +1,46 @@
+--- a/modules/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
++++ b/modules/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
+@@ -12583,7 +12583,10 @@
+ }
+ module_exit(ipa_module_exit);
+ 
++/* The MDT branch imports its firmware helpers as hard dependencies. */
++#if !IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
+ MODULE_SOFTDEP("pre: subsys-pil-tz");
++#endif
+ MODULE_SOFTDEP("pre: qcom-arm-smmu-mod");
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("IPA HW device driver");
+--- a/modules/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
++++ b/modules/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
+@@ -12587,7 +12587,11 @@
+ #if !IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
+ MODULE_SOFTDEP("pre: subsys-pil-tz");
+ #endif
++#if IS_ENABLED(CONFIG_ARM_SMMU)
++MODULE_SOFTDEP("pre: arm_smmu");
++#else
+ MODULE_SOFTDEP("pre: qcom-arm-smmu-mod");
++#endif
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("IPA HW device driver");
+ 
+--- a/modules/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
++++ b/modules/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
+@@ -710,5 +710,6 @@
+ module_init(msm_vidc_init);
+ module_exit(msm_vidc_exit);
+ 
+-MODULE_SOFTDEP("pre: subsys-pil-tz msm-mmrm");
++/* venus_hfi uses qcom_mdt_load/qcom_scm_pas_* hard dependencies. */
++MODULE_SOFTDEP("pre: msm-mmrm");
+ MODULE_LICENSE("GPL v2");
+--- a/pinctrl/pinctrl-waipio.c
++++ b/pinctrl/pinctrl-waipio.c
+@@ -1966,4 +1966,6 @@
+ MODULE_DESCRIPTION("QTI waipio pinctrl driver");
+ MODULE_LICENSE("GPL v2");
+ MODULE_DEVICE_TABLE(of, waipio_pinctrl_of_match);
++#if IS_ENABLED(CONFIG_QCOM_TLMM_VM_IRQCHIP)
+ MODULE_SOFTDEP("pre: qcom_tlmm_vm_irqchip");
++#endif

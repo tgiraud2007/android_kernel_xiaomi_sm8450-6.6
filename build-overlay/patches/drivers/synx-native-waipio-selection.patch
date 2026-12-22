@@ -1,0 +1,13 @@
+--- a/qcom/opensource/synx-kernel-v1/msm/Kbuild
++++ b/qcom/opensource/synx-kernel-v1/msm/Kbuild
+@@ -33,7 +33,10 @@
+ obj-m += synx-driver.o
+ synx-driver-objs := synx/synx_v2.o synx/synx_global_v2.o synx/synx_util_v2.o synx/synx_debugfs_v2.o
+ else
++# Match official waipio.bzl: legacy ipclite is not a waipio target.
++ifneq ($(CONFIG_ARCH_WAIPIO), y)
+ obj-m += synx/ipclite.o
++endif
+ obj-m += synx/qcom_ipc_lite.o
+ obj-m += synx-driver.o
+ synx-driver-objs := synx/synx.o synx/synx_util.o synx/synx_debugfs.o

@@ -1,0 +1,44 @@
+name: Fetch Marble 6.6.165 Kkekeke release ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/fetch-marble-165-kkekeke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download exact Kkekeke release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://github.com/ivanvilk08-netizen/android_kernel_xiaomi_sm8450-6.6/releases/download/Kkekeke/Marble-6.6.165-HyperT-OS4.0.6-Skyward-updated-6f8cff.zip'
+          file='Marble-6.6.165-HyperT-OS4.0.6-Skyward-updated-6f8cff.zip'
+          curl --fail --location --retry 3 --retry-all-errors --output "$file" "$url"
+          echo 'edbc1fcdd9e046153c0e558f828eee1d98a01c1b07eb11c122099df5a633a304  '"$file" | sha256sum --check
+          unzip -t "$file"
+          python3 - <<'PY'
+          import zipfile
+          p = 'Marble-6.6.165-HyperT-OS4.0.6-Skyward-updated-6f8cff.zip'
+          with zipfile.ZipFile(p) as z:
+              infos = z.infolist()
+              names = [i.filename for i in infos]
+              if len(names) != len(set(names)):
+                  raise SystemExit('FAIL: duplicate ZIP entries')
+              bad = [n for n in names if n.startswith('/') or '..' in n.split('/')]
+              if bad:
+                  raise SystemExit('FAIL: unsafe ZIP paths: ' + repr(bad[:10]))
+              print(f'ZIP_OK entries={len(names)} uncompressed_bytes={sum(i.file_size for i in infos)}')
+          PY
+      - name: Upload verified source ZIP for offline audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-6.6.165-kkekeke-source-zip
+          path: Marble-6.6.165-HyperT-OS4.0.6-Skyward-updated-6f8cff.zip
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,180 @@
+name: Audit Marble 6.6.165 Kkekeke ZIP
+
+on:
+  push:
+    branches: [seventeen]
+    paths:
+      - ".github/workflows/audit-marble-165-kkekeke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kmod binutils device-tree-compiler
+      - name: Download exact release asset
+        env:
+          URL: https://github.com/ivanvilk08-netizen/android_kernel_xiaomi_sm8450-6.6/releases/download/Kkekeke/Marble-6.6.165-HyperT-OS4.0.6-Skyward-updated-6f8cff.zip
+          EXPECTED: edbc1fcdd9e046153c0e558f828eee1d98a01c1b07eb11c122099df5a633a304
+        run: |
+          curl -fL --retry 3 "$URL" -o source.zip
+          echo "$EXPECTED  source.zip" | sha256sum -c -
+          unzip -t source.zip
+      - name: Full static archive audit
+        run: |
+          mkdir -p audit extracted
+          python3 - <<'PY'
+          import zipfile, hashlib, os, re, json, stat, pathlib, collections
+          z=zipfile.ZipFile("source.zip")
+          infos=z.infolist()
+          names=[i.filename for i in infos]
+          dup=[n for n,c in collections.Counter(names).items() if c>1]
+          bad=[n for n in names if n.startswith("/") or ".." in pathlib.PurePosixPath(n).parts or "\\\\" in n]
+          total=sum(i.file_size for i in infos)
+          with open("audit/ZIP-INVENTORY.tsv","w") as f:
+              f.write("path\tcompressed\tuncompressed\tcrc32\tmode\n")
+              for i in infos:
+                  f.write(f"{i.filename}\t{i.compress_size}\t{i.file_size}\t{i.CRC:08x}\t{i.external_attr>>16:06o}\n")
+          installer=re.compile(r'(^|/)(install\\.sh|anykernel\\.sh|update-binary|updater-script|update-binary-installer|flash[^/]*|stage|skyward-v4|busybox|magisk|functions|tools)(/|$)|META-INF/',re.I)
+          with open("audit/INSTALLER-MANIFEST.sha256","w") as f:
+              for i in infos:
+                  if not i.is_dir() and installer.search(i.filename):
+                      f.write(hashlib.sha256(z.read(i)).hexdigest()+"  "+i.filename+"\n")
+          classes=collections.defaultdict(list)
+          for n in names:
+              low=n.lower()
+              if low.endswith((".ko",".ko.gz",".ko.xz",".ko.zst")): classes["modules"].append(n)
+              if any(x in low for x in ("dtbo","dtb")): classes["dtb_dtbo"].append(n)
+              if low.endswith(("/image","image.gz","image")) or low.endswith("kernel"): classes["kernel_images"].append(n)
+              if "config" in low and (low.endswith(".config") or "defconfig" in low): classes["configs"].append(n)
+              if installer.search(n): classes["installer_candidates"].append(n)
+          summary={
+            "archive":"source.zip","entries":len(infos),"uncompressed_bytes":total,
+            "duplicate_paths":dup,"unsafe_paths":bad,
+            "zip_test":"passed","classes":{k:{"count":len(v),"paths":v} for k,v in classes.items()}
+          }
+          open("audit/summary.json","w").write(json.dumps(summary,indent=2))
+          print(json.dumps({k:v if k not in ("classes",) else {x:len(y["paths"]) for x,y in v.items()} for k,v in summary.items()},indent=2))
+          if dup or bad: raise SystemExit("Unsafe archive layout detected")
+          z.extractall("extracted")
+          PY
+      - name: Inspect kernel modules and embedded metadata
+        run: |
+          set +e
+          find extracted -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' -o -name '*.ko.zst' \) -print0 | while IFS= read -r -d '' f; do
+            echo "===== $f"
+            modinfo "$f" 2>&1 | grep -E '^(filename|name|vermagic|depends|softdep|srcversion|intree|license):' | head -30
+          done > audit/MODULE-MODINFO.txt
+          find extracted -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' -o -name '*.ko.zst' \) | wc -l > audit/MODULE-COUNT.txt
+          find extracted -type f \( -name 'Image' -o -name 'Image.gz' -o -name 'Image.lz4' -o -name '*.dtb' -o -name '*.dtbo' -o -name '.config' -o -name '*defconfig' \) -print0 | while IFS= read -r -d '' f; do
+            sha256sum "$f"
+            file "$f"
+          done > audit/KERNEL-DTB-CONFIG-FILES.txt
+          find extracted -type f \( -name '*.sh' -o -name 'anykernel.sh' -o -name 'update-binary' -o -name 'updater-script' -o -name '*.py' \) -print > audit/INSTALLER-FILES.txt
+          grep -RniE 'marble|tuna|vendor_boot|vendor_dlkm|system_dlkm|dtbo|slot|active_slot|boot|init_boot|avb|rollback|assert|abort|mount|format|dd if=|blockdev' extracted --include='*.sh' --include='*.py' --include='anykernel.sh' --include='updater-script' > audit/INSTALLER-REVIEW.txt || true
+      - name: Deep inspect nested kernel and component payloads
+        run: |
+          mkdir -p audit/deep-review
+          python3 - <<'PY'
+          import zipfile, os, hashlib, json, pathlib
+          z=zipfile.ZipFile("source.zip")
+          keep=["install.sh","META-INF/com/google/android/update-binary","META-INF/com/google/android/updater-script",
+                "stage/stage.py","stage/recipes.py","stage/image_layout.py","stage/compat.py","stage/module_deps.py",
+                "stage/avbtool.py","stage/standby.py","profile.json","vendor-rules.json",
+                "profiles/hypert-os406-marble/profile.json","profiles/hypert-os406-marble/dtb","profiles/hypert-os406-marble/dtbo",
+                "profiles/os2-215-marble/profile.json","profiles/os2-215-marble/dtb","profiles/os2-215-marble/dtbo",
+                "hardware/dtbo","hardware/HyperT.img","kernels/nova","kernels/rootless",
+                "payload/nova/components.zip","payload/rootless/components.zip",
+                "payload/nova/module-layout.json","payload/rootless/module-layout.json",
+                "recovery/skyward-v4","recovery/skyward-avb-footer"]
+          os.makedirs("audit/deep-review/files",exist_ok=True)
+          manifest=[]
+          for n in keep:
+              b=z.read(n)
+              out="audit/deep-review/files/"+n.replace("/","__")
+              open(out,"wb").write(b)
+              manifest.append({"path":n,"size":len(b),"sha256":hashlib.sha256(b).hexdigest()})
+          open("audit/deep-review/selected-files.json","w").write(json.dumps(manifest,indent=2))
+          for variant in ("nova","rootless"):
+              b=z.read("payload/"+variant+"/components.zip")
+              import io
+              q=zipfile.ZipFile(io.BytesIO(b))
+              names=[]
+              for i in q.infolist():
+                  names.append({"path":i.filename,"size":i.file_size,"compressed":i.compress_size,"crc32":f"{i.CRC:08x}"})
+              open(f"audit/deep-review/{variant}-components-inventory.json","w").write(json.dumps(names,indent=2))
+              open(f"audit/deep-review/{variant}-components-list.txt","w").write("\\n".join(x["path"] for x in names))
+              # Export actual module payloads for ELF/vermagic/CRC analysis.
+              os.makedirs(f"audit/deep-review/{variant}-modules",exist_ok=True)
+              for i in q.infolist():
+                  if i.is_dir(): continue
+                  low=i.filename.lower()
+                  if low.endswith((".ko",".ko.gz",".ko.xz",".ko.zst")) or "modules.dep" in low or "modules.load" in low or "modules.softdep" in low or "modules.alias" in low or "modules.symbols" in low:
+                      dest=f"audit/deep-review/{variant}-modules/"+i.filename.replace("/","__")
+                      open(dest,"wb").write(q.read(i))
+          PY
+          {
+            for f in audit/deep-review/files/*; do file "$f"; sha256sum "$f"; done
+            echo "=== Kernel image strings ==="
+            for f in audit/deep-review/files/kernels__*; do
+              echo "--- $f"
+              strings "$f" | grep -E -m 100 'Linux version|6\\.6\\.|marble|HyperT|Nova|rootless|CONFIG_LOCALVERSION' || true
+            done
+            echo "=== Nested module files ==="
+            find audit/deep-review -type f | grep -E '(\\.ko(\\.(gz|xz|zst))?$|modules\\.(dep|load|softdep|alias|symbols))' | sort || true
+          } > audit/deep-review/DEEP-REPORT.txt
+          for v in nova rootless; do
+            find "audit/deep-review/$v-modules" -type f -print0 | while IFS= read -r -d '' f; do
+              echo "===== $f"
+              modinfo "$f" 2>&1 | grep -E '^(filename|name|vermagic|depends|softdep|srcversion|intree|license):' | head -30
+            done
+          done > audit/deep-review/MODULE-MODINFO.txt
+      - name: Compare upstream project history and patch inventory
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/AMD178B/Marble-6.6-Porting.git upstream
+          cd upstream
+          git checkout 6f8cff6878d021a70ec225a44e0b7a9099f859c5
+          git log -1 --format=fuller > ../audit/UPSTREAM-COMMIT.txt
+          git ls-tree -r --name-only HEAD | grep -Ei 'patch|fix-history|userspace-compat|reproduce|display|ufs|touch|brightness|millet|walt|mglru' > ../audit/UPSTREAM-FIX-INVENTORY.txt || true
+          for f in docs/FIX-HISTORY.zh.md docs/USERSPACE-COMPAT.zh.md docs/REPRODUCE.zh.md; do
+            if [ -f "$f" ]; then cp "$f" "../audit/$(basename "$f")"; fi
+          done
+      - name: Build audit report
+        if: always()
+        run: |
+          {
+            echo "# Marble 6.6.165 Kkekeke — static audit"
+            echo
+            echo "Source asset SHA-256: edbc1fcdd9e046153c0e558f828eee1d98a01c1b07eb11c122099df5a633a304"
+            echo
+            echo "## ZIP summary"
+            cat audit/summary.json 2>/dev/null || true
+            echo
+            echo "## Kernel / DTB / config hashes"
+            cat audit/KERNEL-DTB-CONFIG-FILES.txt 2>/dev/null || true
+            echo
+            echo "## Module count"
+            cat audit/MODULE-COUNT.txt 2>/dev/null || true
+            echo
+            echo "## Installer file list"
+            cat audit/INSTALLER-FILES.txt 2>/dev/null || true
+            echo
+            echo "## Installer safety scan"
+            cat audit/INSTALLER-REVIEW.txt 2>/dev/null || true
+          echo
+          echo '## Deep payload report'
+          cat audit/deep-review/DEEP-REPORT.txt 2>/dev/null || true
+          } > audit/REPORT.md
+      - name: Upload complete audit and extracted installer manifests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-165-kkekeke-full-audit
+          path: audit/
+          retention-days: 14
